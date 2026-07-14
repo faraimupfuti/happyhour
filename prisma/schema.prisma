@@ -1,0 +1,310 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// ENUMS
+// ---------------------------------------------------------------------------
+
+enum Role {
+  BUYER
+  VENDOR
+  ADMIN
+  ARBITER // resolves disputes, can trigger escrow release/refund
+}
+
+enum VendorStatus {
+  PENDING
+  APPROVED
+  SUSPENDED
+  REJECTED
+}
+
+enum ProductStatus {
+  DRAFT
+  ACTIVE
+  OUT_OF_STOCK
+  ARCHIVED
+}
+
+enum OrderStatus {
+  PENDING_PAYMENT   // waiting for buyer to pay (fiat or crypto)
+  PAID_IN_ESCROW    // funds confirmed on-chain / captured, held in escrow
+  SHIPPED
+  DELIVERED         // buyer confirmed receipt -> triggers release countdown
+  COMPLETED         // funds released to vendor
+  DISPUTED
+  REFUNDED
+  CANCELLED
+}
+
+enum PaymentMethod {
+  USDC_ONCHAIN
+  CARD_STRIPE
+}
+
+enum PaymentStatus {
+  AWAITING
+  CONFIRMED
+  FAILED
+  EXPIRED
+}
+
+enum EscrowStatus {
+  NONE
+  FUNDED       // USDC sitting in the on-chain escrow contract / custodial escrow
+  RELEASED     // sent to vendor
+  REFUNDED     // sent back to buyer
+  DISPUTED
+}
+
+enum DisputeStatus {
+  OPEN
+  UNDER_REVIEW
+  RESOLVED_RELEASE
+  RESOLVED_REFUND
+  RESOLVED_SPLIT
+}
+
+enum PayoutStatus {
+  PENDING
+  PROCESSING
+  PAID
+  FAILED
+}
+
+// ---------------------------------------------------------------------------
+// MODELS
+// ---------------------------------------------------------------------------
+
+model User {
+  id            String   @id @default(uuid())
+  email         String   @unique
+  passwordHash  String
+  name          String
+  role          Role     @default(BUYER)
+  walletAddress String?  // buyer's payout/refund wallet (USDC refunds go here)
+  isEmailVerified Boolean @default(false)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  vendor        Vendor?
+  orders        Order[]        @relation("BuyerOrders")
+  reviews       Review[]
+  cart          CartItem[]
+  addresses     Address[]
+  disputesFiled Dispute[]      @relation("DisputeFiler")
+
+  @@index([email])
+}
+
+model Vendor {
+  id            String       @id @default(uuid())
+  userId        String       @unique
+  user          User         @relation(fields: [userId], references: [id])
+  storeName     String
+  slug          String       @unique
+  description   String?
+  logoUrl       String?
+  status        VendorStatus @default(PENDING)
+  commissionPct Float        @default(10) // platform commission, %
+  payoutWallet  String?      // USDC payout address (vendor's own wallet)
+  stripeAccountId String?    // for card-based payouts (Stripe Connect)
+  createdAt     DateTime     @default(now())
+  updatedAt     DateTime     @updatedAt
+
+  products      Product[]
+  orderItems    OrderItem[]
+  payouts       Payout[]
+  orders        Order[]
+
+  @@index([slug])
+}
+
+model Category {
+  id       String     @id @default(uuid())
+  name     String     @unique
+  slug     String     @unique
+  parentId String?
+  parent   Category?  @relation("CategoryTree", fields: [parentId], references: [id])
+  children Category[] @relation("CategoryTree")
+  products Product[]
+}
+
+model Product {
+  id          String        @id @default(uuid())
+  vendorId    String
+  vendor      Vendor        @relation(fields: [vendorId], references: [id])
+  categoryId  String?
+  category    Category?     @relation(fields: [categoryId], references: [id])
+  title       String
+  slug        String        @unique
+  description String
+  priceUsdc   Decimal       @db.Decimal(18, 6) // USDC has 6 decimals
+  compareAtUsdc Decimal?    @db.Decimal(18, 6)
+  images      String[]
+  stock       Int           @default(0)
+  sku         String?
+  status      ProductStatus @default(DRAFT)
+  weightGrams Int?
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+
+  orderItems  OrderItem[]
+  reviews     Review[]
+  cartItems   CartItem[]
+
+  @@index([vendorId])
+  @@index([status])
+}
+
+model Address {
+  id        String  @id @default(uuid())
+  userId    String
+  user      User    @relation(fields: [userId], references: [id])
+  fullName  String
+  line1     String
+  line2     String?
+  city      String
+  state     String?
+  postalCode String
+  country   String
+  phone     String?
+  isDefault Boolean @default(false)
+
+  orders    Order[]
+
+  @@index([userId])
+}
+
+model CartItem {
+  id        String  @id @default(uuid())
+  userId    String
+  user      User    @relation(fields: [userId], references: [id])
+  productId String
+  product   Product @relation(fields: [productId], references: [id])
+  quantity  Int     @default(1)
+  createdAt DateTime @default(now())
+
+  @@unique([userId, productId])
+}
+
+// One buyer checkout can span multiple vendors -> we split into per-vendor
+// Orders that share a cartGroupId, each with its own escrow.
+model Order {
+  id              String        @id @default(uuid())
+  cartGroupId     String        // groups sibling orders created in one checkout
+  buyerId         String
+  buyer           User          @relation("BuyerOrders", fields: [buyerId], references: [id])
+  vendorId        String
+  addressId       String?
+  address         Address?      @relation(fields: [addressId], references: [id])
+  status          OrderStatus   @default(PENDING_PAYMENT)
+  subtotalUsdc    Decimal       @db.Decimal(18, 6)
+  shippingUsdc    Decimal       @db.Decimal(18, 6) @default(0)
+  platformFeeUsdc Decimal       @db.Decimal(18, 6) @default(0)
+  totalUsdc       Decimal       @db.Decimal(18, 6)
+  paymentMethod   PaymentMethod @default(USDC_ONCHAIN)
+
+  // --- escrow / on-chain payment tracking ---
+  escrowStatus       EscrowStatus @default(NONE)
+  escrowOrderIdOnChain String?    // bytes32 order id used in the smart contract
+  escrowTxHashFund     String?    // tx hash that funded escrow
+  escrowTxHashRelease  String?    // tx hash that released/refunded escrow
+  autoReleaseAt        DateTime?  // delivered + N days -> auto release to vendor
+
+  trackingNumber  String?
+  carrier         String?
+  shippedAt       DateTime?
+  deliveredAt     DateTime?
+  completedAt     DateTime?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  items       OrderItem[]
+  payment     Payment?
+  dispute     Dispute?
+  vendor      Vendor        @relation(fields: [vendorId], references: [id])
+
+  @@index([buyerId])
+  @@index([vendorId])
+  @@index([cartGroupId])
+  @@index([status])
+}
+
+model OrderItem {
+  id        String  @id @default(uuid())
+  orderId   String
+  order     Order   @relation(fields: [orderId], references: [id])
+  productId String
+  product   Product @relation(fields: [productId], references: [id])
+  vendorId  String
+  vendor    Vendor  @relation(fields: [vendorId], references: [id])
+  title     String  // snapshot at purchase time
+  priceUsdc Decimal @db.Decimal(18, 6)
+  quantity  Int
+}
+
+// Tracks the actual payment attempt (on-chain USDC transfer or Stripe charge)
+model Payment {
+  id              String        @id @default(uuid())
+  orderId         String        @unique
+  order           Order         @relation(fields: [orderId], references: [id])
+  method          PaymentMethod
+  status          PaymentStatus @default(AWAITING)
+  amountUsdc      Decimal       @db.Decimal(18, 6)
+  chain           String?       // e.g. "base", "polygon", "ethereum"
+  fromAddress     String?       // buyer wallet
+  toAddress       String?       // escrow contract / custodial escrow address
+  txHash          String?       @unique
+  confirmations   Int           @default(0)
+  stripePaymentIntentId String?
+  expiresAt       DateTime?     // payment window for on-chain deposit
+  confirmedAt     DateTime?
+  createdAt       DateTime      @default(now())
+}
+
+model Dispute {
+  id          String        @id @default(uuid())
+  orderId     String        @unique
+  order       Order         @relation(fields: [orderId], references: [id])
+  filedById   String
+  filedBy     User          @relation("DisputeFiler", fields: [filedById], references: [id])
+  reason      String
+  evidenceUrls String[]
+  status      DisputeStatus @default(OPEN)
+  resolutionNote String?
+  resolvedAt  DateTime?
+  createdAt   DateTime      @default(now())
+}
+
+model Review {
+  id        String   @id @default(uuid())
+  productId String
+  product   Product  @relation(fields: [productId], references: [id])
+  userId    String
+  user      User     @relation(fields: [userId], references: [id])
+  rating    Int      // 1-5
+  comment   String?
+  createdAt DateTime @default(now())
+
+  @@unique([productId, userId])
+}
+
+// Aggregate payouts to a vendor once orders are released from escrow
+model Payout {
+  id          String       @id @default(uuid())
+  vendorId    String
+  vendor      Vendor       @relation(fields: [vendorId], references: [id])
+  amountUsdc  Decimal      @db.Decimal(18, 6)
+  status      PayoutStatus @default(PENDING)
+  txHash      String?
+  orderIds    String[]
+  createdAt   DateTime     @default(now())
+  paidAt      DateTime?
+}
